@@ -19,8 +19,21 @@ ROLES=(
   roles/serviceusage.serviceUsageConsumer
 )
 
-gcloud config set project "$PROJECT_ID" >/dev/null
-PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')"
+ACCOUNT="$(gcloud config get account 2>/dev/null)"
+echo "==> Running as ${ACCOUNT:-<not signed in>}"
+if ! PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)' 2>/dev/null)"; then
+  cat >&2 <<EOF
+
+ERROR: ${ACCOUNT:-this account} cannot access project $PROJECT_ID.
+Sign in with an account that is Owner of the project, then run this script again:
+
+  gcloud auth login <owner-email>
+  gcloud config set account <owner-email>
+  bash setup-github-deploy.sh
+EOF
+  exit 1
+fi
+gcloud config set project "$PROJECT_ID" --quiet >/dev/null 2>&1
 
 echo "==> Enabling APIs"
 gcloud services enable iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com
