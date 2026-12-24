@@ -1,0 +1,20 @@
+{
+  "name": "nurse-roster-tests",
+  "private": true,
+  "description": "ชุดทดสอบ E2E (อัดวิดีโอ), performance และ load test ของระบบจัดเวรพยาบาล",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "test:e2e": "playwright test --project=e2e",
+    "test:perf": "playwright test --project=perf",
+    "report": "playwright show-report reports/playwright",
+    "serve": "node support/serve.mjs",
+    "load:smoke": "k6 run -e SCENARIO=smoke load/k6-hosting.js",
+    "load": "k6 run -e SCENARIO=load load/k6-hosting.js",
+    "load:stress": "k6 run -e SCENARIO=stress load/k6-hosting.js",
+    "load:spike": "k6 run -e SCENARIO=spike load/k6-hosting.js"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  }
+}
