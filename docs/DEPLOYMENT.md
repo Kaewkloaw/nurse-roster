@@ -8,6 +8,7 @@ The live site is **https://nurseroster-df4d8.web.app** (Firebase project `nurser
 |---|---|---|
 | Pull request | Playwright E2E + performance tests, then a preview channel (`pr-<number>`, expires after 7 days) with its URL commented on the PR | `ci-cd.yml` |
 | Push / merge to `main` | Tests, then **hosting** deploy to production after approval in the `production` environment, then a smoke check that the live site serves the new build | `ci-cd.yml` |
+| Run workflow on `main` | Same as a push: tests, then approval-gated hosting deploy (manual redeploy) | `ci-cd.yml` |
 | Manual only | `firestore.rules` deploy (type `deploy rules` to confirm), also behind `production` approval | `deploy-rules.yml` |
 
 - Hosting never deploys if the tests fail.
