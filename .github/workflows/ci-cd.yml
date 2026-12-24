@@ -1,0 +1,128 @@
+# CI/CD: test every change, preview pull requests, deploy main to production after approval.
+#
+# Deploy jobs authenticate to Google Cloud with Workload Identity Federation (no stored keys).
+# They are skipped until the repository variables below exist; see docs/DEPLOYMENT.md.
+#   GCP_WORKLOAD_IDENTITY_PROVIDER  projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
+#   GCP_DEPLOY_SERVICE_ACCOUNT      github-deployer@<project>.iam.gserviceaccount.com
+name: CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  FIREBASE_PROJECT: nurseroster-df4d8
+  FIREBASE_TOOLS: firebase-tools@15.39.0
+
+jobs:
+  test:
+    name: Playwright (E2E + performance)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: tests
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: tests/package-lock.json
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Run tests
+        run: npm test
+        env:
+          CI: 'true'
+          SLOWMO: '0'
+          PERF_FACTOR: '3' # shared runners are slower than a desktop
+      - name: Upload report and videos
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-report-${{ github.run_number }}
+          path: tests/reports/
+          retention-days: 14
+
+  preview:
+    name: Preview channel
+    needs: test
+    # Same-repo pull requests only: forks get no cloud credentials.
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && vars.GCP_WORKLOAD_IDENTITY_PROVIDER != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+      - name: Deploy preview channel
+        id: deploy
+        run: |
+          out=$(npx --yes "$FIREBASE_TOOLS" hosting:channel:deploy "pr-${{ github.event.pull_request.number }}" \
+                --project "$FIREBASE_PROJECT" --expires 7d --json --non-interactive)
+          echo "$out"
+          url=$(echo "$out" | jq -r '.result[].url' | head -1)
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+      - name: Comment preview URL
+        env:
+          GH_TOKEN: ${{ github.token }}
+          URL: ${{ steps.deploy.outputs.url }}
+        run: |
+          gh pr comment "${{ github.event.pull_request.number }}" --edit-last --create-if-none \
+            --body "Preview (expires in 7 days): $URL — commit ${GITHUB_SHA::7}. Uses the production Firestore data."
+
+  deploy:
+    name: Deploy hosting to production
+    needs: test
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && vars.GCP_WORKLOAD_IDENTITY_PROVIDER != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: production
+      url: https://nurseroster-df4d8.web.app
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+      - name: Deploy hosting
+        run: |
+          npx --yes "$FIREBASE_TOOLS" deploy --only hosting --project "$FIREBASE_PROJECT" \
+            --non-interactive --message "${GITHUB_SHA::7} by ${{ github.actor }}"
+      - name: Smoke check live site
+        run: |
+          v=$(grep -oE 'app\.js\?v=[^"]+' public/index.html | head -1)
+          for _ in 1 2 3 4 5 6; do
+            html=$(curl -fsS https://nurseroster-df4d8.web.app/ || true)
+            if grep -qF "$v" <<<"$html"; then echo "live serves $v"; exit 0; fi
+            sleep 10
+          done
+          echo "::error::live site does not serve $v"; exit 1

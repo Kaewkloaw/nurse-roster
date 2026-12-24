@@ -1,0 +1,42 @@
+# Firestore security rules are deployed by hand only (Actions → Deploy Firestore rules → Run workflow),
+# and need approval through the production environment. A bad rule can lock everyone out or open data.
+name: Deploy Firestore rules
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type "deploy rules" to confirm
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  FIREBASE_PROJECT: nurseroster-df4d8
+  FIREBASE_TOOLS: firebase-tools@15.39.0
+
+jobs:
+  rules:
+    name: Deploy firestore.rules
+    if: github.ref == 'refs/heads/main' && inputs.confirm == 'deploy rules'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+      - name: Compile check
+        run: npx --yes "$FIREBASE_TOOLS" deploy --only firestore:rules --project "$FIREBASE_PROJECT" --dry-run --non-interactive
+      - name: Deploy
+        run: npx --yes "$FIREBASE_TOOLS" deploy --only firestore:rules --project "$FIREBASE_PROJECT" --non-interactive --message "${GITHUB_SHA::7} by ${{ github.actor }}"
