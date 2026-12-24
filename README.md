@@ -5,6 +5,7 @@
       ตรวจกฎการจัดเวรอัตโนมัติ จัดเวรแบบกระจายภาระงาน และส่งออกเป็นแบบฟอร์มกระดาษพร้อมพิมพ์ 🩵
     </p>
 
+  [![CI/CD](https://github.com/Kaewkloaw/nurse-roster/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/Kaewkloaw/nurse-roster/actions/workflows/ci-cd.yml)
   ![HTML5](https://img.shields.io/badge/HTML5-E34F26?style=for-the-badge&logo=html5&logoColor=white)
   ![CSS3](https://img.shields.io/badge/CSS3-1572B6?style=for-the-badge&logo=css3&logoColor=white)
   ![JavaScript](https://img.shields.io/badge/JavaScript-F7DF1E?style=for-the-badge&logo=javascript&logoColor=black)
@@ -59,7 +60,9 @@ nurse-roster/
 │       ├── export.js         ส่งออก CSV / PNG
 │       └── app.js            session โหลด/บันทึก และ UI ทั้งหมด
 ├── tests/                  <-- Playwright (E2E + performance) และ k6 (load test)
-├── docs/ERD.md             <-- แบบจำลองข้อมูล
+├── docs/                  <-- ERD.md (แบบจำลองข้อมูล), DEPLOYMENT.md (CI/CD)
+├── scripts/               <-- setup-github-deploy.sh (ตั้งค่า deploy ครั้งแรก)
+├── .github/workflows/     <-- CI/CD
 ├── firestore.rules         <-- สิทธิ์การเข้าถึงข้อมูล (ตัวตัดสินจริง)
 ├── firebase.json
 ├── CLAUDE.md               <-- รายละเอียดสถาปัตยกรรม
@@ -108,6 +111,13 @@ npm run load          # terminal 2: load test 50 คนพร้อมกัน 
 ```
 
 ## 🚀 Deploy
+
+**อัตโนมัติผ่าน GitHub Actions** (รายละเอียดใน [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md))
+- Pull Request → รันเทส + สร้างเว็บ preview ชั่วคราว
+- merge เข้า `main` → รันเทส → ผู้ดูแลกดอนุมัติ → deploy หน้าเว็บขึ้น production
+- `firestore.rules` deploy ด้วยมือเท่านั้น (Actions → *Deploy Firestore rules*)
+
+**ด้วยมือ (สำรอง)**
 
 ```bash
 firebase deploy                          # ทั้งหมด

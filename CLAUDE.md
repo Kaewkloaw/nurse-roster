@@ -14,6 +14,7 @@ The app itself has no package.json or linter. Tests live in `tests/` with their 
 - Deploy everything: `firebase deploy`
 - Deploy only rules: `firebase deploy --only firestore:rules`
 - Deploy only hosting: `firebase deploy --only hosting`
+- CI/CD: `.github/workflows/ci-cd.yml` runs the tests on every PR/push, deploys PR previews, and deploys hosting from `main` after approval in the `production` environment. Rules deploy only through the manual `deploy-rules.yml`. Auth uses Workload Identity Federation (see `docs/DEPLOYMENT.md`). Bump the `?v=` query on the CSS/JS links in index.html with front-end changes, because the post-deploy smoke check looks for it.
 
 ## Demo mode vs. Firebase
 
