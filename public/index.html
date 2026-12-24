@@ -7,7 +7,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@400;500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=20261108p">
+<link rel="stylesheet" href="style.css?v=20261224a">
 </head>
 <body>
 <header class="top">
@@ -114,9 +114,12 @@
     <div class="bar">
       <button class="btn btn-primary btn-big" id="autoBtn"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 1.8 4.6L18.5 9l-4.7 1.4L12 15l-1.8-4.6L5.5 9l4.7-1.4Z"/><path d="M19 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8Z"/></svg>จัดเวรอัตโนมัติ</button>
       <button class="btn btn-line btn-big" id="pngDailyBtn"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>ดาวน์โหลดรูป PNG</button>
+      <button class="btn btn-green btn-big" id="confirmBtn" title="ตรวจเงื่อนไขทั้งเดือน แล้วยืนยันและล็อกตาราง"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>ตรวจและยืนยันตาราง</button>
+      <button class="btn btn-line" id="rotLogBtn">ประวัติคิว</button>
       <span class="grow"></span>
       <button class="btn btn-danger" id="clearBtn">ล้างตารางเดือนนี้</button>
     </div>
+    <div id="lockBar"></div>
     <div id="rotBanner"></div>
     <div id="statusBox"></div>
     <div class="tbl-wrap"><table class="sched" id="schedTable"></table></div>
@@ -161,12 +164,12 @@
 </div>
 <div id="toast"></div>
 <input type="file" id="fileIn" accept=".json,application/json" hidden>
-<script src="js/config.js?v=20261108p"></script>
-<script src="js/state.js?v=20261108p"></script>
-<script src="js/rules-engine.js?v=20261108p"></script>
-<script src="js/preset-2570.js?v=20261108p"></script>
-<script src="js/backend.js?v=20261108p"></script>
-<script src="js/export.js?v=20261108p"></script>
-<script src="js/app.js?v=20261108p"></script>
+<script src="js/config.js?v=20261224a"></script>
+<script src="js/state.js?v=20261224a"></script>
+<script src="js/rules-engine.js?v=20261224a"></script>
+<script src="js/preset-2570.js?v=20261224a"></script>
+<script src="js/backend.js?v=20261224a"></script>
+<script src="js/export.js?v=20261224a"></script>
+<script src="js/app.js?v=20261224a"></script>
 </body>
 </html>

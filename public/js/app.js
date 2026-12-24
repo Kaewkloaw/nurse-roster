@@ -6,6 +6,11 @@ const isAdmin=()=>roleOf()==='admin';
 const isNurse=()=>roleOf()==='nurse';
 const canEditRules=()=>isAdmin()||(roleOf()==='head'&&!!session.role.canEditRules);
 const myStaffId=()=>isNurse()?session.role.staffId:null;
+// ผู้ยืนยัน/ล็อก/ปลดล็อกตารางรายเดือน: แอดมิน หรือหัวหน้าแผนก (ตรงกับ firestore.rules)
+const canLock=()=>isAdmin()||roleOf()==='head';
+const monthLocked=()=>!!state.lock;
+let curMonthRaw=null; // เอกสารเดือนปัจจุบันตามที่อยู่ในฐานข้อมูล (ใช้ตอนปลดล็อก ให้แก้เฉพาะช่อง lock)
+function guardLocked(){if(!monthLocked())return false;toast('ตาราง'+monthTitle()+'ยืนยันและล็อกแล้ว — ปลดล็อกก่อนแก้ไข');return true}
 
 function applyUnit(u){
   state.dept=u.name||'';state.staff=(u.staff||[]).map(s=>Object.assign({prefix:'น.ส.',oc:true,ot:true},s));
@@ -18,19 +23,21 @@ function applyUnit(u){
   state.paper=Object.assign(defaultPaper(),u.paper||{});
   state.holidayOverrides=u.holidayOverrides||{};
   state.staffSort=u.staffSort==='manual'?'manual':'name';state.staffLocked=!!u.staffLocked;
+  state.planRange=u.planRange&&u.planRange.from&&u.planRange.to?{from:u.planRange.from,to:u.planRange.to}:null;
+  if(typeof resetDayCache==='function')resetDayCache();
   rawLocked={rules:u.rules||null,shifts:u.shifts||null,name:u.name||''};
 }
 function unitPayload(){
   const ce=canEditRules();
-  return JSON.parse(JSON.stringify({name:isAdmin()?state.dept:rawLocked.name,staff:state.staff,holidayOverrides:state.holidayOverrides,paper:state.paper,staffSort:state.staffSort,staffLocked:!!state.staffLocked,
+  return JSON.parse(JSON.stringify({name:isAdmin()?state.dept:rawLocked.name,staff:state.staff,holidayOverrides:state.holidayOverrides,paper:state.paper,staffSort:state.staffSort,staffLocked:!!state.staffLocked,planRange:state.planRange||null,
     rules:ce?state.rules:rawLocked.rules,shifts:ce?state.shifts:rawLocked.shifts}));
 }
 function monthPayload(){
   const mp=monthPrefix();const assign={};
   for(const k in legacyAssign)if(k.startsWith(mp)&&legacyAssign[k]&&legacyAssign[k].id)assign[k]=legacyAssign[k];
   for(const k in state.assign)if(k.startsWith(mp)&&state.assign[k]&&state.assign[k].id)assign[k]=state.assign[k];
-  const rotQueue=rotEndQueues();
-  return JSON.parse(JSON.stringify({assign,log:state.log.slice(0,100),...(rotQueue?{rotQueue}:{})}));
+  const rr=rotReport();
+  return JSON.parse(JSON.stringify({assign,log:state.log.slice(0,100),...(rr?{rotQueue:rr.queues,rotLog:rr.log}:{}),lock:state.lock||null,lockLog:(state.lockLog||[]).slice(0,50)}));
 }
 const leaveJson=id=>JSON.stringify(Object.keys(state.unavail[id]||{}).filter(k=>state.unavail[id][k]).sort());
 function applyLeaves(map){
@@ -42,7 +49,7 @@ function applyMonth(data,ym,isCur){
   if(data)for(const k in (data.assign||{})){
     if(k.split('|')[1]==='N')legacyAssign[k]=data.assign[k];else state.assign[k]=data.assign[k];
   }
-  if(isCur)state.log=(data&&data.log)||[];
+  if(isCur){state.log=(data&&data.log)||[];state.lock=(data&&data.lock)||null;state.lockLog=(data&&data.lockLog)||[];curMonthRaw=data||null;}
   if(ym===shiftYm(-1))rotPrevQueue=(data&&data.rotQueue)||null;
 }
 function setSave(st,msg){
@@ -57,9 +64,10 @@ async function saveNow(){
   if(!isNurse()){
     const u=JSON.stringify(unitPayload()),mo=JSON.stringify(monthPayload());
     if(u!==lastUnitJson)tasks.push(B.saveUnit(unitId,{...JSON.parse(u),updatedAt:at,updatedBy:by}).then(()=>{lastUnitJson=u;lastUnitAt=at}));
-    if(mo!==lastMonthJson)tasks.push(B.saveMonth(unitId,monthPrefix(),{...JSON.parse(mo),updatedAt:at,updatedBy:by}).then(()=>{lastMonthJson=mo;lastMonthAt=at}));
+    // เดือนที่ล็อกแล้ว ไม่เขียนตาราง (firestore.rules ปฏิเสธอยู่แล้ว) — ยืนยัน/ปลดล็อกเขียนผ่าน lockMonth/unlockMonth
+    if(mo!==lastMonthJson&&!monthLocked())tasks.push(B.saveMonth(unitId,monthPrefix(),{...JSON.parse(mo),updatedAt:at,updatedBy:by}).then(()=>{lastMonthJson=mo;lastMonthAt=at}));
   }
-  const ids=isNurse()?[myStaffId()]:state.staff.map(s=>s.id);
+  const ids=state.staff.map(s=>s.id); // ทุกระดับแก้วันไม่ว่างได้ทุกคนในแผนก (พยาบาลด้วย)
   ids.forEach(id=>{const j=leaveJson(id);if(j!==(lastLeave[id]||'[]')){
     const dates={};JSON.parse(j).forEach(k=>dates[k]=true);
     tasks.push(B.saveLeave(unitId,id,{dates,updatedAt:at,updatedBy:by}).then(()=>{lastLeave[id]=j}));}});
@@ -69,8 +77,7 @@ async function saveNow(){
 }
 async function loadLeaves(){
   state.unavail={};lastLeave={};
-  if(isNurse()){const v=await B.getLeave(unitId,myStaffId());applyLeaves({[myStaffId()]:v});}
-  else applyLeaves(await B.listLeaves(unitId));
+  applyLeaves(await B.listLeaves(unitId));
 }
 async function loadMonths(){
   state.assign={};legacyAssign={};
@@ -101,7 +108,7 @@ function watchCurrent(){
       if(j!==lastLeave[id]){state.unavail[id]=Object.assign({},map[id].dates||{});lastLeave[id]=j;if(map[id].updatedBy&&map[id].updatedBy!==session.user.email)who=firstName(id);}}
     if(who){renderAll();toast('คุณ'+who+' แจ้งวันไม่ว่าง');}
   };
-  unsubs.push(isNurse()?B.watchLeave(unitId,myStaffId(),onLeaves):B.watchLeaves(unitId,onLeaves));
+  unsubs.push(B.watchLeaves(unitId,onLeaves));
 }
 async function openUnit(id){
   try{
@@ -167,21 +174,22 @@ function confirmBox(title,msg,buttons){
   openModal(title,`<p style="font-size:1.08rem;margin:0">${msg}</p>`,buttons.map((b,i)=>`<button class="btn ${b.cls||'btn-line'}" data-i="${i}">${b.label}</button>`).join(''));
   $('#mFoot').querySelectorAll('[data-i]').forEach(el=>el.onclick=()=>{closeModal();const f=buttons[+el.dataset.i].fn;if(f)f();});
 }
-function snapshot(){return JSON.stringify({assign:state.assign,unavail:state.unavail,staff:state.staff,staffSort:state.staffSort,staffLocked:state.staffLocked,holidayOverrides:state.holidayOverrides,rules:state.rules,shifts:state.shifts,paper:state.paper,log:state.log,dept:state.dept})}
+function snapshot(){return JSON.stringify({planRange:state.planRange,assign:state.assign,unavail:state.unavail,staff:state.staff,staffSort:state.staffSort,staffLocked:state.staffLocked,holidayOverrides:state.holidayOverrides,rules:state.rules,shifts:state.shifts,paper:state.paper,log:state.log,dept:state.dept})}
 function pushUndo(){undoStack.push(snapshot());if(undoStack.length>60)undoStack.shift();}
 function undo(){
   if(!undoStack.length){toast('ไม่มีรายการให้ย้อนกลับ');return}
-  Object.assign(state,JSON.parse(undoStack.pop()));SHIFTS=state.shifts;addLog('ย้อนกลับการแก้ไขล่าสุด');markDirty();renderAll();toast('ย้อนกลับแล้ว');
+  const keep=monthLocked()?state.assign:null;Object.assign(state,JSON.parse(undoStack.pop()));if(keep)state.assign=keep; // เดือนที่ล็อกแล้ว ตารางไม่ย้อน
+  SHIFTS=state.shifts;resetDayCache();addLog('ย้อนกลับการแก้ไขล่าสุด');markDirty();renderAll();toast('ย้อนกลับแล้ว');
 }
 function addLog(t){if(isNurse())return;const d=new Date();const who=session?(session.role.name||session.user.email.split('@')[0]):'';state.log.unshift({t,by:who,at:`${pad(d.getDate())}/${pad(d.getMonth()+1)} ${pad(d.getHours())}:${pad(d.getMinutes())}`});if(state.log.length>100)state.log.pop();}
 
 function applyRoleUI(){
   const n=isNurse();
-  ['#autoBtn','#clearBtn','#undoBtn'].forEach(s=>$(s).hidden=n);
+  ['#autoBtn','#clearBtn','#undoBtn','#confirmBtn','#rotLogBtn'].forEach(s=>$(s).hidden=n);
   $('[data-tab="settings"]').hidden=n;
-  $('[data-tab="people"]').innerHTML=`<span class="num">2</span>${n?'แจ้งวันไม่ว่างของฉัน':'รายคน &amp; วันไม่ว่าง'}`;
-  $('#peopleTitle').textContent=n?'แตะวันที่ที่คุณ “ไม่ว่าง / ขอลา” ในแถวชื่อของคุณ':'แตะช่องวันที่ เพื่อทำเครื่องหมาย “ไม่ว่าง”';
-  $('#peopleHint').textContent=n?'หัวหน้าแผนกจะเห็นทันที · แตะซ้ำเพื่อยกเลิก · ถ้าวันนั้นคุณมีเวรอยู่แล้ว กรุณาแจ้งหัวหน้าเพื่อหาคนแทน':'แตะซ้ำเพื่อยกเลิก · แตะที่ชื่อเพื่อแก้ไขข้อมูล';
+  $('[data-tab="people"]').innerHTML=`<span class="num">2</span>${n?'แจ้งวันไม่ว่าง':'รายคน &amp; วันไม่ว่าง'}`;
+  $('#peopleTitle').textContent=n?'แตะช่องวันที่ เพื่อแจ้ง “ไม่ว่าง / ขอลา” ของตัวเองหรือเพื่อนในแผนก':'แตะช่องวันที่ เพื่อทำเครื่องหมาย “ไม่ว่าง”';
+  $('#peopleHint').textContent=n?'หัวหน้าแผนกและทุกคนในแผนกเห็นทันที · แตะซ้ำเพื่อยกเลิก · ถ้าวันนั้นมีเวรอยู่แล้ว กรุณาแจ้งหัวหน้าเพื่อหาคนแทน':'แตะซ้ำเพื่อยกเลิก · แตะที่ชื่อเพื่อแก้ไขข้อมูล';
   $('#helpBox').hidden=n;
   document.querySelectorAll('[data-tab]').forEach(x=>x.classList.toggle('active',x.dataset.tab==='schedule'));
   document.querySelectorAll('#appView .panel').forEach(p=>p.classList.toggle('show',p.id==='tab-schedule'));
@@ -190,11 +198,97 @@ function renderHeader(){$('#monthLabel').textContent=monthTitle();$('#deptLabel'
 
 /* ---------- schedule ---------- */
 function allProblems(){
-  const idx=buildIndex(state.assign);const out=[];let filled=0;const slots=monthSlots();
+  const idx=buildIndex(state.assign);const out=[];let filled=0;const slots=monthSlots();const seen=new Set();
   slots.forEach(s=>{const a=state.assign[s.key];
-    if(!a||!a.id){out.push({s,t:'ยังไม่มีคน'});return}
-    filled++;const pr=slotIssues(s.key,a,idx);if(pr.length)out.push({s,t:fullName(a.id)+' — '+pr.map(p=>p.t).join(', ')});});
+    if(!a||!a.id){const ks=pairKeys(s.key);if(seen.has(ks[0]))return;seen.add(ks[0]);
+      out.push({s,empty:true,t:'ยังไม่มีคน — '+whyUnfilled(s.key,idx)});return}
+    filled++;const pr=slotIssues(s.key,a,idx);if(pr.length)out.push({s,id:a.id,pr,t:fullName(a.id)+' — '+pr.map(p=>p.t).join(', ')});});
   return{out,filled,total:slots.length,idx};
+}
+/* ตรวจตารางทั้งเดือนก่อนยืนยัน: จำนวนคน · ระยะห่าง · OT · ข้อห้ามร่วมกัน · ลำดับคิว (ตรวจข้ามเดือนผ่าน idx ที่มีเดือนก่อน/ถัดไป)
+   คืน [{iso, who, type, slot, cond}] */
+function validateMonth(){
+  const {out}=allProblems();const list=[];
+  out.forEach(o=>{const base={iso:o.s.iso,type:DUTY_TH[dutyType(o.s.iso,o.s.pos)],slot:(o.s.ot?'OT':'เวร'+SHIFTS[o.s.shift].label)+' · '+SLOTM[o.s.pos].short};
+    if(o.empty)list.push({...base,who:'—',cond:o.t});
+    else o.pr.forEach(p=>list.push({...base,who:fullName(o.id),cond:p.t}));});
+  const rr=rotReport();
+  if(rr)rr.log.forEach(e=>{if(!e.id)return;const kind=ROT_KINDS.find(k=>k.k===e.k);const base={iso:e.iso,who:fullName(e.id),type:kind.hol?DUTY_TH.hol:DUTY_TH.ot,slot:'คิว '+kind.label};
+    if(e.out)list.push({...base,cond:'ไม่อยู่ในคิว'+kind.label});
+    e.skip.filter(x=>!x.why).forEach(x=>list.push({...base,cond:`ผิดลำดับคิว — ข้ามคุณ${firstName(x.id)} โดยไม่มีเหตุผล`}));});
+  return list.sort((a,b)=>a.iso<b.iso?-1:a.iso>b.iso?1:0);
+}
+const fmtAt=t=>{const d=new Date(t);return `${d.getDate()} ${TH_MS[d.getMonth()]} ${be(d.getFullYear())} ${pad(d.getHours())}:${pad(d.getMinutes())} น.`};
+const whoAmI=()=>session?(session.role.name||session.user.email):'';
+function openConfirm(){
+  if(!canLock())return;
+  if(monthLocked()){toast('ตารางเดือนนี้ล็อกอยู่แล้ว');return}
+  const list=validateMonth();
+  const tbl=list.length?`<div class="tbl-wrap" style="max-height:44vh"><table class="sched rep"><thead><tr><th>วันที่</th><th>บุคลากร</th><th>ประเภทเวร</th><th>ช่อง</th><th>เงื่อนไขที่ไม่ผ่าน</th></tr></thead><tbody>
+    ${list.map(x=>`<tr><td style="white-space:nowrap">${shortDate(x.iso)}</td><td>${esc(x.who)}</td><td>${esc(x.type)}</td><td>${esc(x.slot)}</td><td>${esc(x.cond)}</td></tr>`).join('')}</tbody></table></div>`:'';
+  openModal('ตรวจและยืนยันตาราง '+monthTitle(),list.length?
+    `<div class="status bad" style="margin-bottom:10px"><div class="ic">!</div><div class="txt"><b>พบ ${list.length} รายการที่ไม่ผ่านเงื่อนไข</b><div>ระบบจะไม่ยืนยันให้อัตโนมัติ — แก้ไขก่อน หรือระบุเหตุผลเพื่อยืนยันทั้งที่มีปัญหา (บันทึกลงประวัติ)</div></div></div>${tbl}
+     <label class="lb">เหตุผลที่ยืนยันทั้งที่มีปัญหา</label><textarea class="textin" id="cfReason" rows="2" placeholder="เช่น บุคลากรไม่เพียงพอช่วงสงกรานต์ หัวหน้าอนุมัติแล้ว"></textarea>`
+    :`<div class="status ok">${okIcon}<div class="txt"><b>ผ่านทุกเงื่อนไข</b><div>จำนวนคนครบ · ระยะห่างเวร · OT · ข้อห้ามอยู่ร่วมกัน · ลำดับคิว (ตรวจต่อเนื่องกับเดือนก่อน/ถัดไปแล้ว)</div></div></div>
+     <p class="hint">เมื่อยืนยันแล้ว ตารางเดือนนี้จะถูกล็อก แก้ไขไม่ได้จนกว่าแอดมินหรือหัวหน้าแผนกจะปลดล็อก · พยาบาลยังแจ้งลาได้</p>`,
+    `<button class="btn btn-line" data-close>ยกเลิก</button><button class="btn ${list.length?'btn-danger':'btn-green'}" id="cfLock" ${list.length?'disabled':''}>${ICON_LOCK} ${list.length?'ยืนยันทั้งที่มีปัญหาและล็อก':'ยืนยันและล็อกตาราง'}</button>`);
+  const rs=$('#cfReason');if(rs)rs.oninput=()=>{$('#cfLock').disabled=!rs.value.trim()};
+  $('#cfLock').onclick=()=>{const reason=rs?rs.value.trim():'';if(list.length&&!reason)return;closeModal();lockMonth(reason,list.length)};
+}
+async function lockMonth(reason,issues){
+  await saveNow();
+  const at=Date.now(),by=session.user.email;
+  const lock={by,name:whoAmI(),at,issues:issues||0,...(reason?{reason}:{})};
+  const lockLog=[{act:'lock',by,name:whoAmI(),at,issues:issues||0,...(reason?{reason}:{})},...(state.lockLog||[])].slice(0,50);
+  const prev={lock:state.lock,lockLog:state.lockLog};
+  state.lock=lock;state.lockLog=lockLog;
+  const doc={...monthPayload(),updatedAt:at,updatedBy:by};
+  saving=true;setSave('saving');
+  try{await B.saveMonth(unitId,monthPrefix(),doc);lastMonthJson=JSON.stringify(monthPayload());lastMonthAt=at;curMonthRaw=doc;undoStack=[];setSave('saved');
+    toast('ยืนยันและล็อกตาราง'+monthTitle()+'แล้ว');}
+  catch(e){console.error(e);Object.assign(state,prev);setSave('error',e&&e.code);}
+  finally{saving=false;renderAll();}
+}
+function unlockMonth(){
+  if(!canLock()||!monthLocked())return;
+  openModal('ปลดล็อกตาราง '+monthTitle()+'?',`<p style="margin-top:0">ยืนยันโดย ${esc(state.lock.name||state.lock.by)} เมื่อ ${fmtAt(state.lock.at)}</p>
+    <label class="lb">เหตุผลที่ปลดล็อก</label><textarea class="textin" id="ulReason" rows="2" placeholder="เช่น แลกเวรกรณีฉุกเฉิน"></textarea>
+    <p class="hint">ปลดล็อกแล้วต้องตรวจและยืนยันใหม่ · การปลดล็อกถูกบันทึกในประวัติ</p>`,
+    `<button class="btn btn-line" data-close>ยกเลิก</button><button class="btn btn-danger" id="ulOk" disabled>ปลดล็อก</button>`);
+  $('#ulReason').oninput=()=>{$('#ulOk').disabled=!$('#ulReason').value.trim()};
+  $('#ulOk').onclick=async()=>{
+    const reason=$('#ulReason').value.trim();if(!reason)return;closeModal();
+    const at=Date.now(),by=session.user.email;
+    const lockLog=[{act:'unlock',by,name:whoAmI(),at,reason},...(state.lockLog||[])].slice(0,50);
+    // แก้เฉพาะ lock/lockLog/updatedAt/updatedBy ของเอกสารเดิม — firestore.rules อนุญาตแค่นี้ตอนเดือนถูกล็อก
+    const doc={...(curMonthRaw||{}),lock:null,lockLog,updatedAt:at,updatedBy:by};
+    saving=true;setSave('saving');
+    try{await B.saveMonth(unitId,monthPrefix(),doc);curMonthRaw=doc;state.lock=null;state.lockLog=lockLog;lastMonthAt=at;
+      lastMonthJson=JSON.stringify(monthPayload());setSave('saved');toast('ปลดล็อกแล้ว — แก้ไขตารางได้');}
+    catch(e){console.error(e);setSave('error',e&&e.code);}
+    finally{saving=false;renderAll();}
+  };
+}
+function renderLockBar(){
+  const el=$('#lockBar');if(!el)return;const L=state.lock;
+  $('#confirmBtn').disabled=!!L;$('#autoBtn').disabled=!!L;$('#clearBtn').disabled=!!L;
+  if(!L){el.innerHTML='';return}
+  el.innerHTML=`<div class="status ok" style="margin-bottom:12px;align-items:center">${okIcon}<div class="txt" style="flex:1;min-width:220px"><b>${ICON_LOCK} ยืนยันและล็อกตาราง${monthTitle()}แล้ว</b>
+    <div class="hint">โดย ${esc(L.name||L.by)} · ${fmtAt(L.at)}${L.issues?` · ยืนยันทั้งที่มีปัญหา ${L.issues} รายการ — เหตุผล: ${esc(L.reason||'')}`:''}</div></div>
+    ${!isNurse()&&canLock()?'<button class="btn btn-line" id="unlockBtn">ปลดล็อก</button>':''}</div>`;
+  const u=$('#unlockBtn');if(u)u.onclick=unlockMonth;
+}
+/* ประวัติคิวหมุนเวรของเดือนนี้: ใครได้เวร วันไหน ใครถูกข้ามเพราะอะไร และคิวตอนสิ้นเดือน */
+function openRotLog(){
+  const rr=rotReport();
+  if(!rr){openModal('ประวัติคิวหมุนเวร '+monthTitle(),'<p class="hint">ยังไม่ได้เปิดคิวหมุนเวร หรือเดือนนี้อยู่ก่อนวันเริ่มคิว (ตั้งได้ในแท็บ 4)</p>');return}
+  const kl=k=>ROT_KINDS.find(x=>x.k===k).label;
+  const rows=rr.log.map(e=>`<tr><td style="white-space:nowrap">${shortDate(e.iso)}</td><td>${esc(kl(e.k))}</td><td>${e.id?`<b>${esc(firstName(e.id))}</b>${e.out?' <span class="mini">ไม่อยู่ในคิว</span>':''}`:'<span style="color:var(--red)">ไม่มีคนพร้อม — คิวเดินต่อไม่ได้</span>'}</td>
+    <td>${e.skip.length?e.skip.map(x=>`${esc(firstName(x.id))}: <span style="color:${x.why?'inherit':'var(--red)'}">${esc(x.why||'ไม่มีเหตุผล (ผิดลำดับคิว)')}</span>`).join('<br>'):'<span class="hint">—</span>'}</td></tr>`).join('');
+  const qs=ROT_KINDS.filter(k=>rr.queues[k.k]).map(k=>`<div style="margin:4px 0"><b>${esc(k.label)}:</b> ${rr.queues[k.k].map(id=>esc(firstName(id))).join(' → ')}</div>`).join('');
+  openModal('ประวัติคิวหมุนเวร '+monthTitle(),`<p class="hint" style="margin-top:0">คนที่ถูกข้ามเพราะไม่พร้อมยังอยู่หัวคิว และได้รับการพิจารณาก่อนในครั้งถัดไป · คนที่ได้เวรแล้วไปต่อท้ายคิว</p>
+    ${rows?`<div class="tbl-wrap" style="max-height:46vh"><table class="sched rep"><thead><tr><th>วันที่</th><th>คิว</th><th>ได้เวร</th><th>ข้ามคิว (เหตุผล)</th></tr></thead><tbody>${rows}</tbody></table></div>`:'<p class="hint">เดือนนี้ยังไม่มีเวรตามคิว</p>'}
+    <h4 style="margin:14px 0 4px">ลำดับคิวตอนสิ้นเดือน (เดือนถัดไปเริ่มจากนี้)</h4>${qs}`);
 }
 const okIcon='<div class="ic"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><path d="m5 12 5 5 9-10"/></svg></div>';
 /* แถบเตือนเหนือตารางเวร เมื่อแผนกนี้ยังไม่ได้ตั้งคิวตามหลักเกณฑ์ปี 2570 */
@@ -207,7 +301,7 @@ function renderRotBanner(){
   const b=$('#rotBannerBtn');if(b)b.onclick=applyPreset2570ToUnit;
 }
 function renderSchedule(){
-  renderRotBanner();
+  renderRotBanner();renderLockBar();
   const {out,filled,total,idx}=allProblems();const sb=$('#statusBox');
   if(isNurse()){
     const me=myStaffId();const c=monthCounts(idx,me);
@@ -217,6 +311,9 @@ function renderSchedule(){
       <div class="hint">ช่องที่มีชื่อคุณจะเป็นกรอบหนา · ต้องการแลกเวร ติดต่อหัวหน้าแผนก</div></div></div>`;
   }else if(filled===0){
     sb.innerHTML=`<div class="status bad"><div class="ic">!</div><div class="txt"><b>เดือนนี้ยังไม่ได้จัดเวร</b><div>กดปุ่ม “จัดเวรอัตโนมัติ” ระบบจะจัดให้ทั้งเดือนในไม่กี่วินาที</div></div></div>`;
+  }else if(monthLocked()){
+    sb.innerHTML=out.length?`<div class="status warn"><div class="txt"><b>ตารางที่ล็อกไว้มี ${out.length} รายการที่ไม่ผ่านเงื่อนไข</b>
+      <ul class="problist">${out.slice(0,6).map(o=>`<li>${shortDate(o.s.iso)} ${o.s.ot?'OT':'เวร'+SHIFTS[o.s.shift].label} · ${SLOTM[o.s.pos].label}: ${esc(o.t)}</li>`).join('')}${out.length>6?`<li>…และอีก ${out.length-6} รายการ</li>`:''}</ul></div></div>`:'';
   }else if(!out.length){
     sb.innerHTML=`<div class="status ok">${okIcon}<div class="txt"><b>เรียบร้อย จัดครบ ${filled}/${total} ช่อง</b><div>ไม่มีใครลาตรงเวร และไม่ผิดกฎของแผนกนี้</div></div></div>`;
   }else{
@@ -235,10 +332,11 @@ function renderSchedule(){
       if(si===0)h+=`<td class="date" rowspan="${shs.length}">${d}</td><td class="dname" rowspan="${shs.length}"${hn?` title="${esc(hn)}"`:''}>${DOW_L[dow(iso)]}${hn?`<small>${esc(hn)}</small>`:rotOn()&&iso>=rotStart()&&isHolQueueDay(iso)?'<small>↻ คิวนักขัตฤกษ์</small>':''}</td>`;
       h+=`<td><span class="shift sh-${sh}">${esc(SHIFTS[sh].label)} <small>${esc(SHIFTS[sh].time)}</small></span></td>`;
       us.forEach(p=>{h+='<td>';const n=needFor(iso,p.key);
-        if(!n)h+='<span class="hint">—</span>';
+        if(!n)h+=`<span class="hint">${SLOTM[p.key].ot&&otBlockedDay(iso)&&((isOff(iso)?state.rules.needOff:state.rules.need)[p.key]||0)?'ไม่มี OT':'—'}</span>`;
         for(let i=0;i<n;i++){
           const k=`${iso}|${sh}|${p.key}|${i}`;const a=state.assign[k];
-          if(!a||!a.id){h+=`<button class="chip empty" data-k="${k}" ${isNurse()?'disabled':''}>${isNurse()?'ว่าง':'+ เลือกคน'}</button>`;continue;}
+          const ro=isNurse()||monthLocked();
+          if(!a||!a.id){h+=`<button class="chip empty" data-k="${k}" ${ro?'disabled':''}>${ro?'ว่าง':'+ เลือกคน'}</button>`;continue;}
           const pr=isNurse()?[]:slotIssues(k,a,idx);const mine=me&&a.id===me;
           h+=`<button class="chip ${p.cls} ${pr.length?'bad':''} ${mine?'mine':''}" data-k="${k}" ${isNurse()?'disabled':''} title="${esc(fullName(a.id)+(pr.length?' — '+pr.map(x=>x.t).join(', '):''))}">${pr.length?ICON_WARN:''}${esc(firstName(a.id))}${a.rot&&!isNurse()?' <small title="จัดตามคิวหมุนเวร">↻</small>':''}${a.locked&&!isNurse()?ICON_LOCK:''}</button>`;
         }
@@ -249,15 +347,19 @@ function renderSchedule(){
   const t=$('#schedTable');t.innerHTML=h+'</tbody>';
   if(!isNurse())t.querySelectorAll('[data-k]').forEach(b=>b.onclick=()=>openSlot(b.dataset.k));
   $('#logBox').hidden=isNurse();
-  $('#logList').innerHTML=state.log.length?state.log.slice(0,30).map(l=>`<li><time>${esc(l.at)}</time>${esc(l.t)}${l.by?` <span class="hint">· ${esc(l.by)}</span>`:''}</li>`).join(''):'<li class="hint">ยังไม่มีการเปลี่ยนแปลง</li>';
+  // ประวัติยืนยัน/ล็อก/ปลดล็อก (ใคร เมื่อไร เหตุผล) แสดงรวมกับประวัติการแก้ไข
+  const lk=(state.lockLog||[]).map(l=>({at:fmtAt(l.at),ms:l.at,t:(l.act==='lock'?'🔒 ยืนยันและล็อกตาราง':'🔓 ปลดล็อกตาราง')+(l.issues?` (มีปัญหา ${l.issues} รายการ)`:'')+(l.reason?' — '+l.reason:''),by:l.name||l.by}));
+  const logs=[...lk,...state.log];
+  $('#logList').innerHTML=logs.length?logs.slice(0,40).map(l=>`<li><time>${esc(l.at)}</time>${esc(l.t)}${l.by?` <span class="hint">· ${esc(l.by)}</span>`:''}</li>`).join(''):'<li class="hint">ยังไม่มีการเปลี่ยนแปลง</li>';
 }
 function tagHtml(pr){
   if(!pr.length)return '<span class="tag ok">ว่าง ไม่ผิดกฎ</span>';
   const lv=Math.max(...pr.map(p=>p.lv));return `<span class="tag w${lv}">${esc([...new Set(pr.map(p=>p.t))].join(', '))}</span>`;
 }
 function openSlot(key){
+  if(guardLocked())return;
   const keys=pairKeys(key);const [iso,,slot]=key.split('|');const cur=state.assign[key];const idx=buildIndex(state.assign);const p0=parseIso(iso);
-  const cands=state.staff.filter(s=>eligible(s,slot)).map(s=>{const pr=unitProblems(keys,s.id,idx);const c=monthCounts(idx,s.id);
+  const cands=state.staff.filter(s=>eligibleOn(s,iso,slot)).map(s=>{const pr=unitProblems(keys,s.id,idx);const c=monthCounts(idx,s.id);
     return{s,pr,c,lv:pr.length?Math.max(...pr.map(p=>p.lv)):0}});
   const rq=rotQueueAt(iso,slot);const qi=id=>{const i=rq?rq.indexOf(id):-1;return i<0?1e3:i};
   cands.sort((a,b)=>a.lv-b.lv||(rq?qi(a.s.id)-qi(b.s.id):0)||(SLOTM[slot].ot?a.c.ot-b.c.ot:a.c.all-b.c.all));
@@ -268,7 +370,7 @@ function openSlot(key){
     b+=`<div class="curbox"><div><div class="hint">คนที่อยู่เวรนี้ตอนนี้</div><div class="who">${esc(fullName(cur.id))}</div>${pr.length?tagHtml(pr):''}</div>
       <button class="btn btn-line" id="lockBtn">${ICON_LOCK} ${cur.locked?'ปลดล็อก (ให้ระบบจัดใหม่ได้)':'ล็อกไว้ (ห้ามระบบเปลี่ยน)'}</button></div>`;}
   b+=`<div class="sec"><h4><span class="n">1</span>ให้คนอื่นทำแทน <span class="hint" style="font-weight:400">— แตะชื่อเพื่อเลือก (สีเขียว = ว่าง)</span></h4><div class="cands">`+
-    cands.map(c=>`<button class="cand ${cur&&cur.id===c.s.id?'cur':''}" data-id="${c.s.id}"><span class="nm">คุณ${esc(c.s.name)}</span><span class="meta">เดือนนี้ ${c.c.all} เวร${c.c.ot?` · OT ${c.c.ot}`:''} (วันหยุด ${c.c.off})</span><br>${cur&&cur.id===c.s.id?'<span class="tag ok">คนปัจจุบัน</span>':tagHtml(c.pr)}</button>`).join('')+`</div></div>`;
+    cands.map(c=>`<button class="cand ${cur&&cur.id===c.s.id?'cur':''}" data-id="${c.s.id}"><span class="nm">คุณ${esc(c.s.name)}</span><span class="meta">เดือนนี้ ${c.c.all} เวร (นักขัตฯ ${c.c.hol} · วันหยุด ${c.c.off})${c.c.ot?` · OT ${c.c.ot}`:''}</span><br>${cur&&cur.id===c.s.id?'<span class="tag ok">คนปัจจุบัน</span>':tagHtml(c.pr)}</button>`).join('')+`</div></div>`;
   if(cur&&cur.id)b+=`<div class="sec"><h4><span class="n">2</span>แลกเวรกับเพื่อน</h4>
       <select class="textin" id="swapSel"><option value="">— เลือกคนที่จะแลกด้วย —</option>${cands.filter(c=>c.s.id!==cur.id).map(c=>`<option value="${c.s.id}">คุณ${esc(c.s.name)}</option>`).join('')}</select>
       <div id="swapList" style="margin-top:10px"></div></div>`;
@@ -303,13 +405,14 @@ function openSlot(key){
 /* เติมช่องที่ว่างของเดือนนี้ (เช่น หลังเอาคนออกจากเวรเพราะเปลี่ยนเป็น OT อย่างเดียว) — ทำเฉพาะเดือนที่จัดไว้แล้ว
    ใช้ autoFill('fix'): คงเวรเดิมที่ไม่ผิดกฎไว้ แล้วหาคนลงช่องว่าง/ช่องที่ผิดกฎ · คืนค่าจำนวนช่องที่เติมได้ */
 function refillEmpty(){
+  if(monthLocked())return 0;
   const ks=monthSlots().map(s=>s.key);const filled=ks.filter(k=>state.assign[k]&&state.assign[k].id).length;const empty=ks.length-filled;
   if(!filled||!empty)return 0;
   autoFill('fix');const after=ks.filter(k=>!(state.assign[k]&&state.assign[k].id)).length;
   return empty-after;
 }
 function fixProblems(){
-  pushUndo();const before=allProblems().out.length;const un=autoFill('fix');
+  if(guardLocked())return;pushUndo();const before=allProblems().out.length;const un=autoFill('fix');
   addLog(`ระบบหาคนแทนอัตโนมัติ (แก้ ${before} ช่อง)`);markDirty();renderAll();
   toast(un?`แก้แล้ว แต่ยังมี ${un} ช่องที่หาคนว่างไม่ได้ ลองปิดกฎบางข้อในแท็บ 4`:'แก้ไขเรียบร้อย ทุกช่องมีคนแล้ว');
 }
@@ -360,12 +463,12 @@ function renderPeople(){
     const list=staffOf(p.key);
     h+=`<tr class="grp" data-gpos="${p.key}"><td colspan="${days.length+3}"><span class="dot" style="background:${p.color}"></span>${p.label} (${list.length} คน)</td></tr>`;
     list.forEach((s,li)=>{
-      const c=monthCounts(idx,s.id);const mine=n&&s.id===me;const ro=n&&!mine;
+      const c=monthCounts(idx,s.id);const mine=n&&s.id===me;const ro=false;
       const canMove=!n&&!state.staffLocked;
       const dragH=canMove?`<span class="dragh" data-drag="${s.id}" title="ลากเพื่อย้ายลำดับ/ตำแหน่ง">${ICON_GRIP}</span>`:'';
       const mv=canMove&&state.staffSort==='manual'?ordBtns('data-mv',s.id+'|-1',s.id+'|1',li>0,li<list.length-1):'';
       const ns=(s.noShift||[]).filter(sh=>SHIFTS[sh]);const tag=s.oc===false?`<span class="mini">${esc(s.posLabel||(s.ot!==false?'OT เท่านั้น':'ไม่อยู่เวร'))}</span>`:
-        (s.posLabel?`<span class="mini">${esc(s.posLabel)}</span>`:'')+(ns.length?`<span class="mini">ไม่ขึ้น${esc(ns.map(sh=>SHIFTS[sh].label).join('/'))}</span>`:'')+(s.ot===false?'<span class="mini">ไม่รับ OT</span>':'');
+        (s.posLabel?`<span class="mini">${esc(s.posLabel)}</span>`:'')+(ns.length?`<span class="mini">ไม่ขึ้น${esc(ns.map(sh=>SHIFTS[sh].label).join('/'))}</span>`:'')+(s.ot===false?'<span class="mini">ไม่รับ OT</span>':'')+(s.hol===false?'<span class="mini">ไม่ขึ้นนักขัตฯ</span>':'');
       h+=`<tr class="${mine?'merow':''}" data-sid="${s.id}" data-spos="${s.pos}"><td class="namecol"><div style="display:flex;align-items:center;gap:4px">${dragH}${mv}<button class="namebtn" data-edit="${s.id}" ${n?'disabled':''}>คุณ${esc(s.name)} ${tag}${n?'':ICON_EDIT}</button></div></td>`;
       days.forEach(iso=>{
         const ms=c.list.filter(x=>x.iso===iso).sort((a,b)=>SH_ORDER.indexOf(a.shift)-SH_ORDER.indexOf(b.shift));
@@ -396,19 +499,19 @@ function renderPeople(){
     t.querySelectorAll('[data-add]').forEach(b=>b.onclick=()=>editPerson(null,b.dataset.add));}
 }
 function toggleUnavail(id,iso){
-  if(isNurse()&&id!==myStaffId())return;
   pushUndo();const u=state.unavail[id]=state.unavail[id]||{};const nm=person(id).name.split(' ')[0];
   if(u[iso]){delete u[iso];addLog(`ยกเลิกวันไม่ว่าง: ${nm} ${shortDate(iso)}`);markDirty();renderAll();if(isNurse())toast('ยกเลิกวันไม่ว่าง '+shortDate(iso)+' แล้ว');return}
   u[iso]=true;addLog(`${nm} ไม่ว่าง ${shortDate(iso)}`);markDirty();renderAll();
   const idx=buildIndex(state.assign);const has=(idx[id]||[]).filter(x=>x.iso===iso);
-  if(isNurse()){toast(has.length?`วันที่ ${shortDate(iso)} คุณมีเวรอยู่ — กรุณาแจ้งหัวหน้าแผนกเพื่อหาคนแทน`:`แจ้งไม่ว่าง ${shortDate(iso)} แล้ว หัวหน้าแผนกจะเห็นทันที`);return}
+  if(isNurse()){toast(has.length?`วันที่ ${shortDate(iso)} ${id===myStaffId()?'คุณ':'คุณ'+nm+' '}มีเวรอยู่ — กรุณาแจ้งหัวหน้าแผนกเพื่อหาคนแทน`:`แจ้งไม่ว่าง ${shortDate(iso)} แล้ว หัวหน้าแผนกจะเห็นทันที`);return}
+  if(has.length&&monthLocked()&&iso.startsWith(monthPrefix())){toast(`คุณ${nm} มีเวร ${shortDate(iso)} ในตารางที่ล็อกแล้ว — ปลดล็อกก่อนหาคนแทน`);return}
   if(has.length)confirmBox('คุณ'+person(id).name+' มีเวรวันนี้',`วันที่ ${shortDate(iso)} มีเวร${[...new Set(has.map(slotWord))].join(', ')} อยู่ ต้องการให้ระบบหาคนที่ว่างมาแทนเลยไหม?`,[
     {label:'ยังไม่ต้อง'},
     {label:'ให้ระบบหาคนแทน',cls:'btn-primary',fn:()=>{
       const idx2=buildIndex(state.assign);const done=new Set();
       has.forEach(x=>{const ks=pairKeys(x.key);if(done.has(ks[0]))return;done.add(ks[0]);
-        const c=state.staff.filter(s=>eligible(s,x.pos)&&s.id!==id).map(s=>({s,pr:unitProblems(ks,s.id,idx2),n:x.ot?monthCounts(idx2,s.id).ot:monthCounts(idx2,s.id).all})).filter(o=>!o.pr.length).sort((a,b)=>a.n-b.n)[0];
-        if(c){ks.forEach(k=>{state.assign[k]={id:c.s.id,locked:true};(idx2[c.s.id]=idx2[c.s.id]||[]).push({key:k,iso,shift:k.split('|')[1],pos:x.pos,ot:x.ot,dn:dayNum(iso),off:isOff(iso)})});
+        const c=state.staff.filter(s=>eligibleOn(s,iso,x.pos)&&s.id!==id).map(s=>({s,pr:unitProblems(ks,s.id,idx2),n:x.ot?monthCounts(idx2,s.id).ot:monthCounts(idx2,s.id).all})).filter(o=>!o.pr.length).sort((a,b)=>a.n-b.n)[0];
+        if(c){ks.forEach(k=>{state.assign[k]={id:c.s.id,locked:true};idxAdd(idx2,c.s.id,k)});
           addLog(`${shortDate(iso)} ${unitLabel(ks)}: ${nm} → ${c.s.name.split(' ')[0]} (แทนอัตโนมัติ)`);toast('ได้คนแทน: คุณ'+c.s.name);}
         else{ks.forEach(k=>delete state.assign[k]);toast('ไม่มีคนว่างที่ไม่ผิดกฎ — ไปเลือกเองในแท็บ 1');}
       });
@@ -424,16 +527,16 @@ function editPerson(id,posKey){
     <label class="lb">ตำแหน่ง</label>
     <div class="toggles" id="pPos">${POS.map(x=>`<button class="tbtn ${x.key===p.pos?'on':''}" data-v="${x.key}">${x.label}</button>`).join('')}</div>
     <label class="lb">ขึ้นเวรอะไรได้บ้าง</label>
-    <div class="toggles" id="pDuty">${SH_ORDER.map(sh=>`<button class="tbtn ${p.oc!==false&&!(p.noShift||[]).includes(sh)?'on':''}" data-v="${sh}">เวร${esc(SHIFTS[sh].label)}</button>`).join('')}<button class="tbtn ${p.ot!==false?'on':''}" data-v="OT">OT</button></div>
+    <div class="toggles" id="pDuty">${SH_ORDER.map(sh=>`<button class="tbtn ${p.oc!==false&&!(p.noShift||[]).includes(sh)?'on':''}" data-v="${sh}">เวร${esc(SHIFTS[sh].label)}</button>`).join('')}<button class="tbtn ${p.ot!==false?'on':''}" data-v="OT">OT</button><button class="tbtn ${p.hol!==false?'on':''}" data-v="HOL">นักขัตฤกษ์</button></div>
     <p class="hint" id="pDutyHint" style="margin:6px 0 0"></p>
     <label class="lb">ตำแหน่งที่แสดงในใบลงเวลา (ไม่บังคับ)</label>
     <input class="textin" id="pLabel" value="${esc(p.posLabel||'')}" placeholder="เว้นว่าง = RN / PN · หรือใส่ เช่น CO, Sup., CLA">`,
     `${id?'<button class="btn btn-danger" id="pDel">ลบคนนี้</button>':''}<button class="btn btn-line" data-close>ยกเลิก</button><button class="btn btn-primary" id="pSave">บันทึก</button>`);
   let pos=p.pos,pre=p.prefix||'น.ส.';
-  const duty=new Set([...SH_ORDER.filter(sh=>p.oc!==false&&!(p.noShift||[]).includes(sh)),...(p.ot!==false?['OT']:[])]);
+  const duty=new Set([...SH_ORDER.filter(sh=>p.oc!==false&&!(p.noShift||[]).includes(sh)),...(p.ot!==false?['OT']:[]),...(p.hol!==false?['HOL']:[])]);
   const dutyHint=()=>{const reg=SH_ORDER.filter(sh=>duty.has(sh));$('#pDutyHint').textContent=
     !reg.length&&duty.has('OT')?'ขึ้น OT อย่างเดียว — ไม่จัดเวรเช้า/เย็นให้':!reg.length?'ไม่จัดเวรใด ๆ ให้ (เช่น หัวหน้า, Sup.)':
-    reg.length<SH_ORDER.length?`จัดให้เฉพาะเวร${reg.map(sh=>SHIFTS[sh].label).join(', ')}${duty.has('OT')?' และ OT':''}`:duty.has('OT')?'ขึ้นได้ทุกเวรและ OT':'ขึ้นได้ทุกเวร แต่ไม่รับ OT';};
+    (reg.length<SH_ORDER.length?`จัดให้เฉพาะเวร${reg.map(sh=>SHIFTS[sh].label).join(', ')}${duty.has('OT')?' และ OT':''}`:duty.has('OT')?'ขึ้นได้ทุกเวรและ OT':'ขึ้นได้ทุกเวร แต่ไม่รับ OT')+(duty.has('HOL')?'':' · ไม่ขึ้นเวรนักขัตฤกษ์ (ไม่อยู่ในคิวนักขัตฤกษ์)');};
   $('#pDuty').querySelectorAll('.tbtn').forEach(b=>b.onclick=()=>{const v=b.dataset.v;duty.has(v)?duty.delete(v):duty.add(v);b.classList.toggle('on',duty.has(v));dutyHint()});dutyHint();
   const grp=(sel,set)=>$(sel).querySelectorAll('.tbtn').forEach(b=>b.onclick=()=>{set(b.dataset.v);$(sel).querySelectorAll('.tbtn').forEach(x=>x.classList.toggle('on',x===b))});
   grp('#pPos',v=>pos=v);grp('#pPre',v=>pre=v);
@@ -441,9 +544,10 @@ function editPerson(id,posKey){
   $('#pSave').onclick=()=>{
     const nm=$('#pName').value.trim().replace(/^(คุณ|น\.ส\.|นางสาว|นาง|นาย)\s*/,'');if(!nm){toast('กรุณาใส่ชื่อ');return}
     const reg=SH_ORDER.filter(sh=>duty.has(sh));const oc=reg.length>0,ot=duty.has('OT');const noShift=oc?SH_ORDER.filter(sh=>!duty.has(sh)):[];
-    pushUndo();const v={name:nm,pos,prefix:pre,oc,ot,noShift,posLabel:$('#pLabel').value.trim()};
-    if(id){const old=person(id);Object.assign(old,v);for(const k in state.assign){const [,sh,sl]=k.split('|');
-      if(state.assign[k]&&state.assign[k].id===id&&(!eligible(old,sl)||(!SLOTM[sl].ot&&noShift.includes(sh))))delete state.assign[k];}addLog('แก้ไขข้อมูล คุณ'+nm);const nf=refillEmpty();if(nf)toast(`หาคนแทนในเวรที่ว่างให้แล้ว ${nf} ช่อง`);}
+    pushUndo();const v={name:nm,pos,prefix:pre,oc,ot,hol:duty.has('HOL'),noShift,posLabel:$('#pLabel').value.trim()};
+    if(id){const old=person(id);Object.assign(old,v);for(const k in state.assign){const [iso,sh,sl]=k.split('|');
+      if(monthLocked()&&iso.startsWith(monthPrefix()))continue; // เดือนที่ล็อกแล้วไม่แตะ
+      if(state.assign[k]&&state.assign[k].id===id&&(!eligibleOn(old,iso,sl)||(!SLOTM[sl].ot&&noShift.includes(sh))))delete state.assign[k];}addLog('แก้ไขข้อมูล คุณ'+nm);const nf=refillEmpty();if(nf)toast(`หาคนแทนในเวรที่ว่างให้แล้ว ${nf} ช่อง`);}
     else{state.staff.push(Object.assign({id:'x'+Date.now().toString(36)},v));addLog('เพิ่ม คุณ'+nm+' ('+POSM[pos].label+')');}
     markDirty();closeModal();renderAll();
   };
@@ -461,27 +565,35 @@ function reportCols(){
 function reportRows(){
   const idx=buildIndex(state.assign);const mp=monthPrefix();const cols=reportCols();
   return POS.map(p=>({p,rows:staffOf(p.key).map(s=>{
-    const l=monthCounts(idx,s.id).list;const oc=l.filter(x=>!x.ot);
-    return{s,hist:(HIST[s.id]||{all:0}).all,est:!!(HIST[s.id]&&HIST[s.id].est),per:cols.map(c=>oc.filter(x=>x.off===c.off&&x.shift===c.s).length),total:oc.length,ot:l.length-oc.length,days:new Set(l.map(x=>x.iso)).size,
+    const mc=monthCounts(idx,s.id);const l=mc.list;const oc=l.filter(x=>!x.ot);const H=HIST[s.id]||{all:0,hol:0,ot:0};
+    return{s,hist:H.all,est:!!H.est,base:mc.base,hol:mc.hol,rAll:H.all+mc.all,rHol:(H.hol||0)+mc.hol,rOt:(H.ot||0)+mc.ot,per:cols.map(c=>oc.filter(x=>x.off===c.off&&x.shift===c.s).length),total:oc.length,ot:l.length-oc.length,days:new Set(l.map(x=>x.iso)).size,
       hours:Math.round(oc.reduce((a,x)=>a+hoursOf(x.shift),0)*10)/10,
       leave:Object.keys(state.unavail[s.id]||{}).filter(i=>i.startsWith(mp)&&state.unavail[s.id][i]).length,dates:[...new Set(l.map(x=>x.iso))].sort()};
   })})).filter(g=>g.rows.length);
 }
+const ymLabel=ym=>{const [y,m]=ym.split('-').map(Number);return `${TH_MS[m-1]} ${be(y)}`};
+function rangeText(){const w=histWindow();return rangeActive()?`ช่วง ${ymLabel(w.from)} – ${ymLabel(w.to)}`:`12 เดือนก่อน + เดือนนี้`}
 function renderReport(){
   const cols=reportCols();const groups=reportRows();const all=groups.flatMap(g=>g.rows);const max=Math.max(1,...all.map(r=>r.total+r.ot));
-  const showOT=usedSlots().some(s=>s.ot);
-  let h=`<div class="rep-cards"><div class="rcard"><div class="rl">เวรทั้งเดือน (รวมทุกคน)</div><div class="rv">${all.reduce((s,r)=>s+r.total,0)}</div><div class="rl">${esc(state.dept)} · ${monthTitle()}</div></div>`+
+  const showOT=usedSlots().some(s=>s.ot);const sum0=f=>all.reduce((s,r)=>s+f(r),0);
+  let h=`<div class="rep-cards"><div class="rcard"><div class="rl">เวรพื้นฐาน + นักขัตฤกษ์ (รวมทุกคน)</div><div class="rv">${sum0(r=>r.total)}</div><div class="rl">พื้นฐาน ${sum0(r=>r.base)} · นักขัตฤกษ์ ${sum0(r=>r.hol)}${showOT?` · OT แยก ${sum0(r=>r.ot)}`:''}</div></div>`+
     groups.map(g=>{const t=g.rows.filter(r=>r.s.oc!==false).map(r=>r.total);if(!t.length)return '';const avg=t.reduce((a,b)=>a+b,0)/t.length;
-      return `<div class="rcard"><div class="rl"><span class="dot" style="background:${g.p.color}"></span>${g.p.label} ในเวร OC (${t.length} คน)</div><div class="rv">${avg.toFixed(1)} <small>เวร/คน</small></div><div class="rl">น้อยสุด ${Math.min(...t)} · มากสุด ${Math.max(...t)}</div></div>`}).join('')+`</div>`;
-  const nc=cols.length+8+(showOT?1:0);
-  h+=`<div class="tbl-wrap" style="max-height:none"><table class="sched rep"><thead><tr><th>ชื่อ-สกุล</th>${cols.map(c=>`<th class="n">${esc(c.h)}<br><small>${c.sub}</small></th>`).join('')}<th class="n">รวมเวร</th>${showOT?'<th class="n">OT</th>':''}<th class="n">วันที่<br>ขึ้นเวร</th><th class="n">ชั่วโมง<br><small>ไม่รวม OT</small></th><th class="n">วันลา</th><th class="n">สะสม<br><small>12 เดือนก่อน</small></th><th class="n">รวมสะสม<br><small>รวมเดือนนี้</small></th><th style="min-width:150px">เทียบจำนวนเวร</th></tr></thead><tbody>`;
+      const rt=g.rows.filter(r=>r.s.oc!==false).map(r=>r.rAll);
+      return `<div class="rcard"><div class="rl"><span class="dot" style="background:${g.p.color}"></span>${g.p.label} ในเวร OC (${t.length} คน)</div><div class="rv">${avg.toFixed(1)} <small>เวร/คน</small></div><div class="rl">เดือนนี้ ${Math.min(...t)}–${Math.max(...t)} · ${esc(rangeText())} ${Math.min(...rt)}–${Math.max(...rt)}</div></div>`}).join('')+`</div>`;
+  const nc=cols.length+12+(showOT?2:0);
+  h+=`<p class="hint" style="margin:0 0 8px">ยอดเวรรายเดือน = เวรพื้นฐาน + เวรนักขัตฤกษ์ · OT นับแยก · สะสม (${esc(rangeText())}) ใช้เกลี่ยภาระเวรเวลาจัดอัตโนมัติ — ตั้งช่วงเวลาได้ในแท็บ 4</p>
+  <div class="tbl-wrap" style="max-height:none"><table class="sched rep"><thead><tr><th>ชื่อ-สกุล</th>${cols.map(c=>`<th class="n">${esc(c.h)}<br><small>${c.sub}</small></th>`).join('')}
+    <th class="n">พื้นฐาน</th><th class="n">นักขัตฤกษ์</th><th class="n">รวมเวร<br><small>พื้นฐาน+นักขัตฯ</small></th>${showOT?'<th class="n">OT<br><small>แยก</small></th>':''}<th class="n">วันที่<br>ขึ้นเวร</th><th class="n">ชั่วโมง<br><small>ไม่รวม OT</small></th><th class="n">วันลา</th>
+    <th class="n">สะสม<br><small>รวมเวร</small></th><th class="n">สะสม<br><small>นักขัตฯ</small></th>${showOT?'<th class="n">สะสม<br><small>OT</small></th>':''}<th style="min-width:150px">เทียบจำนวนเวร</th></tr></thead><tbody>`;
   groups.forEach(g=>{
     h+=`<tr class="grp"><td colspan="${nc}"><span class="dot" style="background:${g.p.color}"></span>${g.p.label}</td></tr>`;
-    g.rows.forEach(r=>{h+=`<tr><td><b>คุณ${esc(r.s.name)}</b>${r.s.oc===false?' <span class="mini">ไม่อยู่เวร OC</span>':''}<div class="hint" style="font-size:.8rem">${r.dates.map(i=>parseIso(i).d).join(', ')||'-'}</div></td>
-      ${r.per.map(v=>`<td class="n">${v}</td>`).join('')}<td class="n big">${r.total}</td>${showOT?`<td class="n">${r.ot}</td>`:''}<td class="n">${r.days}</td><td class="n">${r.hours}</td><td class="n">${r.leave||'-'}</td><td class="n">${r.s.oc===false?'-':r.hist+(r.est?'*':'')}</td><td class="n big">${r.s.oc===false?'-':r.hist+r.total}</td>
+    g.rows.forEach(r=>{const noOc=r.s.oc===false;h+=`<tr><td><b>คุณ${esc(r.s.name)}</b>${noOc?' <span class="mini">ไม่อยู่เวร OC</span>':''}<div class="hint" style="font-size:.8rem">${r.dates.map(i=>parseIso(i).d).join(', ')||'-'}</div></td>
+      ${r.per.map(v=>`<td class="n">${v}</td>`).join('')}<td class="n">${r.base}</td><td class="n">${r.hol}</td><td class="n big">${r.total}</td>${showOT?`<td class="n">${r.ot}</td>`:''}<td class="n">${r.days}</td><td class="n">${r.hours}</td><td class="n">${r.leave||'-'}</td>
+      <td class="n big">${noOc?'-':r.rAll+(r.est?'*':'')}</td><td class="n">${noOc?'-':r.rHol}</td>${showOT?`<td class="n">${r.rOt}</td>`:''}
       <td><div class="barbg"><div class="bar" style="width:${r.total/max*100}%;background:${g.p.color}"></div></div></td></tr>`});
-    const sum=f=>g.rows.reduce((s,r)=>s+f(r),0);
-    h+=`<tr class="sum"><td>รวม${g.p.label}</td>${cols.map((c,i)=>`<td class="n">${sum(r=>r.per[i])}</td>`).join('')}<td class="n big">${sum(r=>r.total)}</td>${showOT?`<td class="n">${sum(r=>r.ot)}</td>`:''}<td class="n">${sum(r=>r.days)}</td><td class="n">${Math.round(sum(r=>r.hours)*10)/10}</td><td class="n">${sum(r=>r.leave)||'-'}</td><td class="n">${sum(r=>r.s.oc===false?0:r.hist)}</td><td class="n big">${sum(r=>r.s.oc===false?0:r.hist+r.total)}</td><td></td></tr>`;
+    const sum=f=>g.rows.reduce((s,r)=>s+f(r),0);const oc=f=>r=>r.s.oc===false?0:f(r);
+    h+=`<tr class="sum"><td>รวม${g.p.label}</td>${cols.map((c,i)=>`<td class="n">${sum(r=>r.per[i])}</td>`).join('')}<td class="n">${sum(r=>r.base)}</td><td class="n">${sum(r=>r.hol)}</td><td class="n big">${sum(r=>r.total)}</td>${showOT?`<td class="n">${sum(r=>r.ot)}</td>`:''}<td class="n">${sum(r=>r.days)}</td><td class="n">${Math.round(sum(r=>r.hours)*10)/10}</td><td class="n">${sum(r=>r.leave)||'-'}</td>
+      <td class="n big">${sum(oc(r=>r.rAll))}</td><td class="n">${sum(oc(r=>r.rHol))}</td>${showOT?`<td class="n">${sum(r=>r.rOt)}</td>`:''}<td></td></tr>`;
   });
   $('#reportBox').innerHTML=h+'</tbody></table></div>';
 }
@@ -499,6 +611,12 @@ function renderSettings(){
   const tog=f=>`<div class="toggles" style="margin-top:6px">${SH_ORDER.map(s=>`<button class="tbtn ${r[f].includes(s)?'on':''}" data-sh="${f}" data-v="${s}" ${dis}>เวร${esc(SHIFTS[s].label)}</button>`).join('')}</div>`;
   const pin=(k,l)=>`<label class="lb">${l}</label><input class="textin" data-paper="${k}" value="${esc(P[k])}">`;
   $('#settingsBox').innerHTML=`
+  ${rangeCard()}
+  <div class="card"><h3>เงื่อนไขเวรพื้นฐาน / นักขัตฤกษ์ / OT</h3><p class="hint">ตรวจต่อเนื่องข้ามเดือน (ดูเวรปลายเดือนก่อนและต้นเดือนถัดไปด้วย) · ยอดเวรรายเดือนนับเวรนักขัตฤกษ์รวมในเวรพื้นฐาน · OT นับแยก</p>
+    <div class="row"><label>วันว่างเต็มที่ต้องคั่นระหว่างเวรพื้นฐาน/นักขัตฤกษ์<small>2 = ขึ้นวันจันทร์ ขึ้นได้อีกเร็วสุดวันพฤหัสบดี · 0 = ไม่ใช้กฎนี้</small></label>${stepper('minGap',r.minGap||0,dis)}</div>
+    ${sw('otAfterBase','ห้าม OT วันถัดจากเวรพื้นฐาน/นักขัตฤกษ์','ขึ้นเวรวันจันทร์ → ห้าม OT วันอังคาร (OT วันก่อนเวรทำได้)')}
+    ${sw('noOtOnOff','ไม่มี OT ในวันหยุดและวันนักขัตฤกษ์','รวมวันทำงานที่คั่นวันหยุดและใช้คิวนักขัตฤกษ์ · ใช้กับทุกคน')}
+  </div>
   <div class="card"><h3>กฎการจัดเวร</h3><p class="hint">สีเขียว = ใช้กฎนี้ · ระบบจะไม่จัดให้ผิดกฎ และขึ้นเตือนสีแดงถ้าแก้ด้วยมือแล้วผิดกฎ (กฎข้อ 1, 4, 5 ไม่ใช้กับ OT)</p>
     ${sw('evNextMorning',`เวร${esc(SHIFTS.A.label)} ห้ามต่อเวรเช้าวันรุ่งขึ้น`,'คนอยู่เวรเย็นวันนี้ จะไม่ได้เวรเช้าพรุ่งนี้')}
     ${sw('holidaySame','วันหยุด: ทุกเวรของวันเป็นคนเดียวกัน','เช่น คนเดียวอยู่ทั้งเช้าและเย็นวันเสาร์ (นับแยกเวร)')}
@@ -548,9 +666,31 @@ function renderSettings(){
     $('#holName').focus();
     $('#holOk').onclick=()=>{pushUndo();state.holidayOverrides[iso]=$('#holName').value.trim()||'วันหยุด';addLog('เพิ่มวันหยุด '+shortDate(iso));markDirty();closeModal();renderAll();};
   });
-  bindRotationCard(Bx);bindConflictCard(Bx);
+  bindRotationCard(Bx);bindConflictCard(Bx);bindRangeCard();
   const di=$('#deptIn');if(di)di.onchange=()=>{state.dept=di.value.trim()||state.dept;markDirty();renderHeader()};
   const du=$('#delUnitBtn');if(du)du.onclick=()=>deleteUnit(unitId,state.dept);
+}
+/* ---------- ช่วงเวลาจัดตารางและเกลี่ยเวร (unit.planRange = {from:'YYYY-MM', to:'YYYY-MM'}) ---------- */
+function rangeCard(){
+  const R=state.planRange||{};const y0=state.year;const years=[y0-2,y0-1,y0,y0+1,y0+2];
+  const sel=(id,v)=>{const [y,m]=(v||'').split('-').map(Number);
+    return `<select class="textin" id="${id}m" style="width:auto">${['<option value="">— เดือน —</option>',...TH_M.map((t,i)=>`<option value="${i+1}" ${m===i+1?'selected':''}>${t}</option>`)].join('')}</select>
+      <select class="textin" id="${id}y" style="width:auto">${['<option value="">— ปี —</option>',...years.map(x=>`<option value="${x}" ${y===x?'selected':''}>${be(x)}</option>`)].join('')}</select>`};
+  const on=rangeActive();
+  return `<div class="card"><h3>ช่วงเวลาจัดตารางและกระจายจำนวนเวร</h3>
+    <p class="hint">ระบบนับยอดเวรของทุกเดือนในช่วงนี้ (ทั้งที่จัดแล้วก่อนและหลังเดือนที่เปิดอยู่) เพื่อเกลี่ยภาระให้เท่ากันทั้งช่วง · ยอดเวรพื้นฐานนับรวมเวรนักขัตฤกษ์ · OT คำนวณแยก · ไม่ตั้ง = ใช้ 12 เดือนก่อนหน้า</p>
+    <div class="row" style="display:block"><label>เริ่มต้น</label><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">${sel('prF',R.from)}</div></div>
+    <div class="row" style="display:block"><label>สิ้นสุด</label><div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">${sel('prT',R.to)}</div></div>
+    <p class="hint" style="margin:6px 0 0">${state.planRange?(on?`ใช้อยู่: ${esc(rangeText())}`:`${monthTitle()} อยู่นอกช่วงที่ตั้ง — ใช้ 12 เดือนก่อนหน้าแทน`):'ยังไม่ได้ตั้งช่วงเวลา'}
+      ${state.planRange?' · <button class="linkbtn" id="prClear" type="button">ล้างช่วงเวลา</button>':''}</p></div>`;
+}
+function bindRangeCard(){
+  const val=id=>{const m=$('#'+id+'m').value,y=$('#'+id+'y').value;return m&&y?ymOf(+y,+m-1):''};
+  const ch=async()=>{const f=val('prF'),t=val('prT');if(!f||!t)return;
+    if(f>t){toast('เดือนเริ่มต้นต้องไม่อยู่หลังเดือนสิ้นสุด');renderSettings();return}
+    pushUndo();state.planRange={from:f,to:t};addLog(`ตั้งช่วงเวลาจัดตาราง ${ymLabel(f)} – ${ymLabel(t)}`);markDirty();await loadHistory();renderAll();toast('ตั้งช่วงเวลาแล้ว — ยอดสะสมและการจัดอัตโนมัติใช้ช่วงนี้');};
+  ['prFm','prFy','prTm','prTy'].forEach(id=>{const el=$('#'+id);if(el)el.onchange=ch});
+  const c=$('#prClear');if(c)c.onclick=async()=>{pushUndo();state.planRange=null;addLog('ล้างช่วงเวลาจัดตาราง');markDirty();await loadHistory();renderAll()};
 }
 /* ---------- การ์ดคิวหมุนเวร ---------- */
 function rotList(kind,create){
@@ -622,7 +762,7 @@ function preset2570Issues(){
 }
 function applyPreset2570ToUnit(){
   const P=PRESET_2570;const {plan,otOnly,missing}=preset2570Plan();
-  const ym=monthPrefix(),has=monthSlots().some(s=>state.assign[s.key]&&state.assign[s.key].id),redo=has&&ym>=P.start.slice(0,7);
+  const ym=monthPrefix(),has=monthSlots().some(s=>state.assign[s.key]&&state.assign[s.key].id),redo=has&&ym>=P.start.slice(0,7)&&!monthLocked();
   confirmBox('ตั้งคิวตามหลักเกณฑ์ปี 2570?',`<ul style="margin:0;padding-left:18px">
     <li>เปิดคิวหมุนเวร เริ่ม 1 ม.ค. 2570</li>
     <li>OT RN (${plan.otrn.length} คน): ${esc(plan.otrn.map(firstName).join(' → '))}</li>
@@ -636,37 +776,42 @@ function applyPreset2570ToUnit(){
     [{label:'ยกเลิก'},{label:redo?'ตั้งคิวและจัดเวรใหม่':'ตั้งคิว',cls:'btn-primary',fn:()=>{
       pushUndo();state.rules.rotation=plan;Object.assign(state.holidayOverrides,P.holidays);
       otOnly.forEach(s=>{s.oc=false;s.ot=true;s.noShift=[]});
-      for(const k in state.assign){const a=state.assign[k];if(a&&otOnly.some(s=>s.id===a.id)&&!SLOTM[k.split('|')[2]].ot)delete state.assign[k];}
+      for(const k in state.assign){const a=state.assign[k];if(monthLocked()&&k.startsWith(monthPrefix()))continue;if(a&&otOnly.some(s=>s.id===a.id)&&!SLOTM[k.split('|')[2]].ot)delete state.assign[k];}
       let un=0,nf=0;if(redo)un=autoFill('keepLocked');else nf=refillEmpty();
       addLog('ตั้งคิวหมุนเวรตามหลักเกณฑ์ปี 2570'+(redo?` และจัดเวร${monthTitle()}ใหม่`:nf?` (หาคนแทน ${nf} ช่อง)`:''));markDirty();renderAll();
       toast(redo?(un?`ตั้งคิวและจัดใหม่แล้ว แต่ยังว่าง ${un} ช่อง`:'ตั้งคิวและจัดเวรใหม่แล้ว')+' — กด › แล้ว “จัดเวรอัตโนมัติ” เดือนถัดไปทีละเดือน':'ตั้งคิวแล้ว — ไปเดือน ม.ค. 2570 แล้วกด “จัดเวรอัตโนมัติ” ทีละเดือน');}}]);
 }
 /* ---------- การ์ดกฎห้ามอยู่เวรร่วมกัน (rules.conflicts) ---------- */
 const slotName=s=>s==='any'?'ช่องใดก็ได้':'ช่อง '+SLOTM[s].short;
+const typeName=t=>!t||t==='any'?'':DUTY_TH[t];
+const sideDesc=(sl,ty)=>[typeName(ty),slotName(sl||'any')].filter(Boolean).join(' · ');
 const namesOf=ids=>(ids||[]).map(id=>person(id)?firstName(id):'(ไม่พบชื่อ)').join(', ')||'—';
 function conflictCard(dis){
   const cs=state.rules.conflicts||[];
-  return `<div class="card"><h3>กฎห้ามอยู่เวรร่วมกัน</h3><p class="hint">เช่น คนที่เพิ่งย้ายมาตำแหน่งใหม่ ห้ามอยู่วันเดียวกับคนใหม่อีกคน · ระบบจัดอัตโนมัติจะหลีกเลี่ยง และขึ้นเตือนถ้าแก้มือแล้วผิดกฎ</p>
-    ${cs.length?`<ol style="margin:6px 0 10px 18px;padding:0">${cs.map((c,i)=>`<li style="margin:6px 0"><b>${esc(namesOf(c.a))}</b> <span class="hint">(${slotName(c.aSlot||'any')})</span>
-      ห้ามอยู่${c.scope==='shift'?'เวรเดียวกัน':'วันเดียวกัน'}กับ <b>${esc(namesOf(c.b))}</b> <span class="hint">(${slotName(c.bSlot||'any')})</span>${c.note?` <span class="hint">· ${esc(c.note)}</span>`:''}
+  return `<div class="card"><h3>กฎห้ามอยู่เวรร่วมกัน</h3><p class="hint">ระบุเป็นรายคน คู่ หรือกลุ่ม และเลือกประเภทเวรได้ เช่น Senior A ห้ามขึ้นเวรพื้นฐานร่วมกับ Junior B · Junior C ที่ขึ้นเวรพื้นฐาน ห้ามอยู่วันเดียวกับ OT ของ E, F, H · ระบบจัดอัตโนมัติจะหลีกเลี่ยง และตรวจซ้ำก่อนยืนยันตาราง</p>
+    ${cs.length?`<ol style="margin:6px 0 10px 18px;padding:0">${cs.map((c,i)=>`<li style="margin:6px 0"><b>${esc(namesOf(c.a))}</b> <span class="hint">(${esc(sideDesc(c.aSlot,c.aType))})</span>
+      ห้ามอยู่${c.scope==='shift'?'เวรเดียวกัน':'วันเดียวกัน'}กับ <b>${esc(namesOf(c.b))}</b> <span class="hint">(${esc(sideDesc(c.bSlot,c.bType))})</span>${c.note?` <span class="hint">· ${esc(c.note)}</span>`:''}
       <button class="btn btn-line" style="padding:0 8px" data-cedit="${i}" ${dis}>แก้</button><button class="icox" style="vertical-align:middle" data-cdel="${i}" ${dis} aria-label="ลบกฎ" title="ลบกฎ">${ICON_X}</button></li>`).join('')}</ol>`:'<p class="hint">ยังไม่มีกฎ</p>'}
     <button class="btn btn-primary" id="addConflict" ${dis}>+ เพิ่มกฎ</button></div>`;
 }
 function openConflict(i){
-  const cs=state.rules.conflicts||[];const c=i==null?{a:[],aSlot:'any',b:[],bSlot:'any',scope:'day',note:''}:cs[i];
+  const cs=state.rules.conflicts||[];const c=i==null?{a:[],aSlot:'any',aType:'any',b:[],bSlot:'any',bType:'any',scope:'day',note:''}:cs[i];
+  const typeSel=(id,v)=>`<select class="textin" id="${id}"><option value="any">ทุกประเภทเวร</option>${['base','hol','ot'].map(t=>`<option value="${t}" ${v===t?'selected':''}>${DUTY_TH[t]}</option>`).join('')}</select>`;
   const slotSel=(id,v)=>`<select class="textin" id="${id}"><option value="any">ช่องใดก็ได้</option>${SLOTS.map(s=>`<option value="${s.key}" ${v===s.key?'selected':''}>${esc(s.short)} — ${esc(s.label)}</option>`).join('')}</select>`;
   const checks=(g,sel)=>`<div class="cands" style="max-height:220px;overflow:auto">${POS.map(p=>{const l=staffOf(p.key);return l.length?`<div class="hint" style="margin-top:6px">${esc(p.label)}</div>`+l.map(s=>`<label style="display:block;padding:2px 0"><input type="checkbox" data-g="${g}" value="${s.id}" ${sel.includes(s.id)?'checked':''}> ${esc(s.name)}</label>`).join(''):''}).join('')}</div>`;
   openModal(i==null?'เพิ่มกฎห้ามอยู่เวรร่วมกัน':'แก้กฎห้ามอยู่เวรร่วมกัน',`
     <label class="lb" style="margin-top:0">กลุ่มที่ 1 — เลือกชื่อ</label>${checks('a',c.a||[])}
+    <label class="lb">กลุ่มที่ 1 ขึ้นเวรประเภท</label>${typeSel('cfAType',c.aType||'any')}
     <label class="lb">กลุ่มที่ 1 อยู่ในช่อง</label>${slotSel('cfASlot',c.aSlot||'any')}
-    <label class="lb">ห้ามอยู่</label><select class="textin" id="cfScope"><option value="day">วันเดียวกัน</option><option value="shift" ${c.scope==='shift'?'selected':''}>เวรเดียวกัน (เช้า/เย็น เดียวกัน)</option></select>
+    <label class="lb">ห้ามอยู่</label><select class="textin" id="cfScope"><option value="day">วันเดียวกัน</option><option value="shift" ${c.scope==='shift'?'selected':''}>เวรเดียวกัน (เช้า/เย็น เดียวกัน · OT กับ OT)</option></select>
     <label class="lb">กับกลุ่มที่ 2 — เลือกชื่อ</label>${checks('b',c.b||[])}
+    <label class="lb">กลุ่มที่ 2 ขึ้นเวรประเภท</label>${typeSel('cfBType',c.bType||'any')}
     <label class="lb">กลุ่มที่ 2 อยู่ในช่อง</label>${slotSel('cfBSlot',c.bSlot||'any')}
     <label class="lb">หมายเหตุ (ไม่บังคับ)</label><input class="textin" id="cfNote" value="${esc(c.note||'')}" placeholder="เช่น เพิ่งย้ายมาตำแหน่ง Senior">`,
     `<button class="btn btn-line" data-close>ยกเลิก</button><button class="btn btn-primary" id="cfOk">บันทึกกฎ</button>`);
   $('#cfOk').onclick=()=>{
     const pick=g=>[...document.querySelectorAll(`#mBody input[data-g="${g}"]:checked`)].map(x=>x.value);
-    const v={a:pick('a'),aSlot:$('#cfASlot').value,b:pick('b'),bSlot:$('#cfBSlot').value,scope:$('#cfScope').value,note:$('#cfNote').value.trim()};
+    const v={a:pick('a'),aSlot:$('#cfASlot').value,aType:$('#cfAType').value,b:pick('b'),bSlot:$('#cfBSlot').value,bType:$('#cfBType').value,scope:$('#cfScope').value,note:$('#cfNote').value.trim()};
     if(!v.a.length||!v.b.length){toast('เลือกชื่ออย่างน้อย 1 คนในแต่ละกลุ่ม');return}
     pushUndo();state.rules.conflicts=cs.slice();if(i==null)state.rules.conflicts.push(v);else state.rules.conflicts[i]=v;
     addLog('แก้กฎห้ามอยู่เวรร่วมกัน');markDirty();closeModal();renderAll();toast('บันทึกกฎแล้ว — กดจัดเวรอัตโนมัติใหม่เพื่อใช้กฎนี้');
@@ -796,7 +941,7 @@ function editUser(r,units){
 }
 
 /* ---------- wiring ---------- */
-function renderAll(){if(!unitId)return;renderHeader();renderSchedule();renderPeople();renderReport();renderSettings();}
+function renderAll(){if(!unitId)return;resetDayCache();renderHeader();renderSchedule();renderPeople();renderReport();renderSettings();}
 document.querySelectorAll('[data-tab]').forEach(t=>t.onclick=()=>{
   document.querySelectorAll('[data-tab]').forEach(x=>x.classList.toggle('active',x===t));
   document.querySelectorAll('#appView .panel').forEach(p=>p.classList.toggle('show',p.id==='tab-'+t.dataset.tab));});
@@ -839,7 +984,8 @@ async function purgeStaff(idList,label){
     const at=Date.now(),by=session.user.email,cur=monthPrefix(),changed={};
     const months=await B.listMonths(unitId);           // เดือนอื่น ๆ ทั้งหมด
     changed[cur]={...monthPayload(),updatedAt:at,updatedBy:by};
-    for(const ym in months){if(ym===cur)continue;
+    if(monthLocked())delete changed[cur]; // เดือนที่ล็อกแล้วเก็บตามเดิม (firestore.rules ไม่ให้แก้)
+    for(const ym in months){if(ym===cur||(months[ym]&&months[ym].lock))continue;
       const as=(months[ym]&&months[ym].assign)||{};const keep={};let hit=false;
       for(const k in as){if(as[k]&&ids.has(as[k].id))hit=true;else keep[k]=as[k]}
       if(hit)changed[ym]={...months[ym],assign:keep,updatedAt:at,updatedBy:by};}
@@ -929,15 +1075,18 @@ async function openHolidayTable(year){
 }
 function runAuto(mode){pushUndo();const un=autoFill(mode);addLog(`จัดเวรอัตโนมัติ ${monthTitle()}${mode==='keepLocked'?' (คงช่องที่ล็อกไว้)':''}`);markDirty();renderAll();
   const nx=shiftYm(1);const nextDone=rotOn()&&Object.keys(state.assign).some(k=>k.startsWith(nx)&&state.assign[k]&&state.assign[k].id);
-  toast((un?`จัดแล้ว แต่มี ${un} ช่องที่หาคนว่างไม่ได้ — ลองปิดกฎบางข้อในแท็บ 4`:'จัดเวรครบทุกช่องแล้ว')+(nextDone?' · เดือนถัดไปจัดไว้แล้ว คิวหมุนเวรอาจไม่ต่อเนื่อง ควรจัดเดือนถัดไปใหม่':''));}
+  toast((un?`จัดแล้ว แต่มี ${un} ช่องที่หาคนว่างไม่ได้ — ดูสาเหตุในกรอบสีแดงเหนือตาราง`:'จัดเวรครบทุกช่องแล้ว')+(nextDone?' · เดือนถัดไปจัดไว้แล้ว คิวหมุนเวรอาจไม่ต่อเนื่อง ควรจัดเดือนถัดไปใหม่':''));}
 $('#autoBtn').onclick=()=>{
+  if(guardLocked())return;
   const mk=monthSlots().map(s=>s.key);const has=mk.filter(k=>state.assign[k]&&state.assign[k].id);const locked=has.filter(k=>state.assign[k].locked).length;
   if(!has.length){runAuto('all');return}
   confirmBox('จัดเวรใหม่ทั้งเดือน?',`เดือนนี้มีตารางอยู่แล้ว${locked?` และมี <b>${locked} ช่อง</b> ที่แก้ด้วยมือ (มีรูปกุญแจ)`:''} ต้องการจัดใหม่แบบไหน?`,[
     {label:'ยกเลิก'},...(locked?[{label:'จัดใหม่ทั้งหมด',fn:()=>runAuto('all')}]:[]),
     {label:locked?'จัดใหม่ แต่คงช่องที่แก้เอง':'จัดใหม่',cls:'btn-primary',fn:()=>runAuto(locked?'keepLocked':'all')}]);
 };
-$('#clearBtn').onclick=()=>confirmBox('ล้างตารางเดือนนี้?','เวรทุกช่องในเดือนนี้จะถูกลบ (กด “ย้อนกลับ” ได้ถ้ากดผิด)',[
+$('#confirmBtn').onclick=async()=>{await saveNow();openConfirm()};
+$('#rotLogBtn').onclick=openRotLog;
+$('#clearBtn').onclick=()=>guardLocked()||confirmBox('ล้างตารางเดือนนี้?','เวรทุกช่องในเดือนนี้จะถูกลบ (กด “ย้อนกลับ” ได้ถ้ากดผิด)',[
   {label:'ยกเลิก'},{label:'ล้างตาราง',cls:'btn-danger',fn:()=>{pushUndo();monthSlots().forEach(s=>delete state.assign[s.key]);addLog('ล้างตาราง '+monthTitle());markDirty();renderAll();}}]);
 $('#loginForm').onsubmit=async e=>{
   e.preventDefault();$('#liErr').textContent='';$('#liBtn').disabled=true;

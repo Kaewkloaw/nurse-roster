@@ -2,8 +2,8 @@ function downloadBlob(blob,name){const a=document.createElement('a');a.href=URL.
 const fileTag=()=>`${state.dept}-${TH_M[state.month]}-${be(state.year)}`.replace(/[\\/:*?"<>|\s]+/g,'_');
 function exportCSV(){
   const cols=reportCols();
-  const lines=[[`รายงานจำนวนเวร ${state.dept} ${monthTitle()}`],['ชื่อ-สกุล','ตำแหน่ง',...cols.map(c=>`${c.h} (${c.sub})`),'รวมเวร','OT','วันที่ขึ้นเวร','ชั่วโมง (ไม่รวม OT)','วันลา','วันที่มีเวร']];
-  reportRows().forEach(g=>g.rows.forEach(r=>lines.push([(r.s.prefix||'')+' '+r.s.name,g.p.label,...r.per,r.total,r.ot,r.days,r.hours,r.leave,r.dates.map(i=>parseIso(i).d).join(' ')])));
+  const lines=[[`รายงานจำนวนเวร ${state.dept} ${monthTitle()}`],['ชื่อ-สกุล','ตำแหน่ง',...cols.map(c=>`${c.h} (${c.sub})`),'เวรพื้นฐาน','เวรนักขัตฤกษ์','รวมเวร (พื้นฐาน+นักขัตฤกษ์)','OT','วันที่ขึ้นเวร','ชั่วโมง (ไม่รวม OT)','วันลา',`สะสมรวมเวร (${rangeText()})`,'สะสมนักขัตฤกษ์','สะสม OT','วันที่มีเวร']];
+  reportRows().forEach(g=>g.rows.forEach(r=>lines.push([(r.s.prefix||'')+' '+r.s.name,g.p.label,...r.per,r.base,r.hol,r.total,r.ot,r.days,r.hours,r.leave,r.rAll,r.rHol,r.rOt,r.dates.map(i=>parseIso(i).d).join(' ')])));
   downloadBlob(new Blob(['﻿'+lines.map(l=>l.map(v=>`"${String(v).replace(/"/g,'""')}"`).join(',')).join('\r\n')],{type:'text/csv'}),`รายงานจำนวนเวร-${fileTag()}.csv`);
   toast('ดาวน์โหลดไฟล์ Excel (CSV) แล้ว');
 }

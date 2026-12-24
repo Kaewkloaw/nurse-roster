@@ -28,15 +28,23 @@ service cloud.firestore {
             && (me().get('canEditRules', false) == true || !changed().hasAny(['rules', 'shifts'])));
 
       // ตารางเวรรายเดือน (YYYY-MM): พยาบาลอ่านได้ แก้ไม่ได้
+      // เดือนที่ยืนยันและล็อกแล้ว (lock != null): แก้ได้เฉพาะ lock/lockLog (ปลดล็อก) โดยแอดมินหรือหัวหน้าแผนก
+      // ผู้ล็อกต้องบันทึกอีเมลตัวเองใน lock.by
       match /months/{monthId} {
+        function lockedNow() { return resource != null && resource.data.get('lock', null) != null; }
+        function lockByMe()  { return !('lock' in request.resource.data) || request.resource.data.lock == null
+                                      || request.resource.data.lock.by == myEmail(); }
         allow read: if isAdmin() || isHeadOf(unitId) || isNurseOf(unitId);
-        allow write: if isAdmin() || isHeadOf(unitId);
+        allow create: if (isAdmin() || isHeadOf(unitId)) && lockByMe();
+        allow update: if (isAdmin() || isHeadOf(unitId))
+          && (!lockedNow() || changed().hasOnly(['lock', 'lockLog', 'updatedAt', 'updatedBy']))
+          && (!changed().hasAny(['lock']) || lockByMe());
+        allow delete: if (isAdmin() || isHeadOf(unitId)) && !lockedNow();
       }
 
-      // วันไม่ว่างรายคน: พยาบาลอ่าน/แก้ได้เฉพาะของตัวเอง
+      // วันไม่ว่างรายคน: ทุกคนในแผนก (รวมพยาบาล) อ่าน/แก้ได้ของทุกคนในแผนกตัวเอง
       match /leaves/{staffId} {
-        allow read, write: if isAdmin() || isHeadOf(unitId)
-          || (isNurseOf(unitId) && me().staffId == staffId);
+        allow read, write: if isAdmin() || isHeadOf(unitId) || isNurseOf(unitId);
       }
     }
   }
